@@ -932,7 +932,9 @@ bool com_liamhnam_AMDVirtVm::setup(uint32_t flags)
         uint32_t r[4];
         amdvirt_cpuid(0xD, 0, r);
         fXcr0Supported = ((uint64_t)r[3] << 32) | r[0];
-        fFpuSize       = r[1];
+        /* Use CPUID.0xD.0 ECX (max XSAVE area for all supported XCR0 bits, e.g. 2688 B for Zen 5 AVX-512)
+         * rather than EBX (current thread XCR0), matching HvFrontend's xsaveBytes(). */
+        fFpuSize       = (r[2] >= amdvirt::fpu::kHeaderEnd && r[2] <= AMDVIRT_FPU_AREA_MAX) ? r[2] : r[1];
         if (fFpuSize < amdvirt::fpu::kHeaderEnd || fFpuSize > AMDVIRT_FPU_AREA_MAX) {
             AMDVIRT_ERR("VM: XSAVE area of %u bytes is not supported (limit %u)", fFpuSize, AMDVIRT_FPU_AREA_MAX);
             return false;
@@ -1296,12 +1298,12 @@ IOReturn com_liamhnam_AMDVirtVm::run(bool skipInstruction, AMDVirtExit *out)
         const uint64_t guestX = fGuestXcr0 | amdvirt::fpu::XCR0_X87 | amdvirt::fpu::XCR0_SSE;
         const bool wasTs = amdvirt::fpu::clearTs();
         const uint64_t hostX = amdvirt::fpu::xgetbv0();
-        if (guestX & ~hostX) {
+        if (!amdvirt::fpu::validXcr0(guestX, fXcr0Supported)) {
             fRunCpu = -1;
             amdvirt::fpu::restoreTs(wasTs);
             ml_set_interrupts_enabled(ints);
-            AMDVIRT_ERR("VmRun: guest XCR0 0x%llx needs state this thread has not enabled (0x%llx)",
-                    (unsigned long long)guestX, (unsigned long long)hostX);
+            AMDVIRT_ERR("VmRun: guest XCR0 0x%llx is not supported by CPU (0x%llx)",
+                    (unsigned long long)guestX, (unsigned long long)fXcr0Supported);
             rc = kIOReturnUnsupported;
             break;
         }
@@ -1623,9 +1625,10 @@ IOReturn com_liamhnam_AMDVirtVm::getFpu(AMDVirtFpuState *out)
 
 IOReturn com_liamhnam_AMDVirtVm::setFpu(const AMDVirtFpuState *in)
 {
-    /* Everything XRSTOR or XSETBV would fault on is refused here: a fault in the kernel is a panic. */
-    const uint64_t hostX = amdvirt::fpu::xgetbv0();
-    if (in->size != fFpuSize || !amdvirt::fpu::validXcr0(in->xcr0, fXcr0Supported) || (in->xcr0 & ~hostX) ||
+    /* Everything XRSTOR or XSETBV would fault on is refused here: a fault in the kernel is a panic.
+     * Note: XNU enables AVX-512 in host XCR0 lazily per thread (0x7 -> 0xE7), so do not reject guest XCR0
+     * bits that the physical CPU supports (fXcr0Supported); VmRun swaps XCR0 with interrupts disabled. */
+    if (in->size != fFpuSize || !amdvirt::fpu::validXcr0(in->xcr0, fXcr0Supported) ||
         !amdvirt::fpu::validArea(in->area, fFpuSize, in->xcr0 | amdvirt::fpu::XCR0_X87 | amdvirt::fpu::XCR0_SSE))
         return kIOReturnBadArgument;
     IOLockLock(fLock);
