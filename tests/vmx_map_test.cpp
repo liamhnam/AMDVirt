@@ -215,6 +215,27 @@ void testExits()
     CHECK((v.qual & 0xF) == 3 && ((v.qual >> 4) & 3) == 0 && ((v.qual >> 8) & 0xF) == 3);
     CHECK(translateExit(ex(4, (1ull << 63) | 9), &v) && (v.qual & 0xF) == 4 && ((v.qual >> 4) & 3) == 1 && ((v.qual >> 8) & 0xF) == 9);
     CHECK(translateExit(ex(0x65, (1ull << 63) | 1), &v) && (v.qual & 0xF) == 0 && ((v.qual >> 4) & 3) == 0);   /* selective CR0 write */
+    /* CLTS (0F 06) and LMSW (0F 01 /6): SVM clears bit 63 of EXITINFO1 on CR0 write. Must never become MOV CR0, RAX! */
+    {
+        SvmExit clts = ex(0x10, 0, 0, 0x1000, 0x1002);
+        clts.insnLen = 2; clts.insnBytes[0] = 0x0F; clts.insnBytes[1] = 0x06;
+        CHECK(translateExit(clts, &v) && v.reason == VMX_CR_ACCESS);
+        CHECK((v.qual & 0xF) == 0 && ((v.qual >> 4) & 3) == 2 && ((v.qual >> 8) & 0xF) == 0 && v.instrLen == 2);
+
+        /* CLTS with REX prefix (48 0F 06) */
+        SvmExit cltsRex = ex(0x10, 0, 0, 0x1000, 0x1003);
+        cltsRex.insnLen = 3; cltsRex.insnBytes[0] = 0x48; cltsRex.insnBytes[1] = 0x0F; cltsRex.insnBytes[2] = 0x06;
+        CHECK(translateExit(cltsRex, &v) && ((v.qual >> 4) & 3) == 2);
+
+        /* CLTS fallback when insnBytes not populated (length 2 -> CLTS) */
+        CHECK(translateExit(ex(0x10, 0, 0, 0x1000, 0x1002), &v) && ((v.qual >> 4) & 3) == 2);
+
+        /* LMSW AX (0F 01 F0: ModRM 0xF0 has reg=6) */
+        SvmExit lmsw = ex(0x10, 0, 0, 0x1000, 0x1003);
+        lmsw.insnLen = 3; lmsw.insnBytes[0] = 0x0F; lmsw.insnBytes[1] = 0x01; lmsw.insnBytes[2] = 0xF0;
+        CHECK(translateExit(lmsw, &v) && v.reason == VMX_CR_ACCESS);
+        CHECK((v.qual & 0xF) == 0 && ((v.qual >> 4) & 3) == 3 && ((v.qual >> 8) & 0xF) == 0);
+    }
     /* Debug registers. */
     CHECK(translateExit(ex(0x30 + 7, 2), &v) && v.reason == VMX_DR_ACCESS && (v.qual & 7) == 7 && !(v.qual & 16) && ((v.qual >> 8) & 0xF) == 2);
     CHECK(translateExit(ex(0x20 + 6, 0), &v) && (v.qual & 16));

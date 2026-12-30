@@ -323,13 +323,15 @@ public:
      */
     bool recordExit(uint32_t nptPerm)
     {
-        SvmExit in;
+        SvmExit in = {};
         in.code = fVmcb->control.exitCode;
         in.info1 = fVmcb->control.exitInfo1;
         in.info2 = fVmcb->control.exitInfo2;
         in.rip = fVmcb->save.rip;
         in.nextRip = fVmcb->control.nextRip;
         in.nptPerm = nptPerm;
+        in.insnLen = fVmcb->control.insnLen;
+        memcpy(in.insnBytes, fVmcb->control.insnBytes, sizeof(in.insnBytes));
 
         VmxExit out;
         bool ok = translateExit(in, &out);

@@ -1426,6 +1426,35 @@ IOReturn com_liamhnam_AMDVirtVm::run(bool skipInstruction, AMDVirtExit *out)
         }
 
         /*
+         * CLTS on AMD SVM triggers VMEXIT_CR0_WRITE (0x10) with EXITINFO1 bit 63 == 0 whenever CR0 write
+         * intercept is active. On Intel VMX, CLTS only exits when CR0_MASK masks CR0.TS (bit 3); otherwise
+         * it clears CR0.TS directly in hardware without exiting to userland. Emulate that fast path here
+         * (for CPL == 0) so macOS/Linux guests don't take thousands of unnecessary userland exits on CLTS.
+         */
+        if (fVmx && (code == 0x10 || code == 0x65) && !(v->control.exitInfo1 >> 63) && v->save.cpl == 0) {
+            const uint32_t nextLen = v->control.nextRip > v->save.rip
+                ? (uint32_t)(v->control.nextRip - v->save.rip) : 0;
+            if (amdvirt::vmx::classifyCr0NonMov(v->control.insnBytes, v->control.insnLen, nextLen) == 2u &&
+                !(fVmcs.get(amdvirt::vmx::F_CR0_MASK) & (1ull << 3))) {
+                const uint64_t advance = v->control.nextRip
+                    ? v->control.nextRip
+                    : (v->save.rip + (v->control.insnLen ? v->control.insnLen : 2u));
+                v->save.cr0 &= ~(1ull << 3);
+                v->save.rip  = advance;
+                if (v->control.exitIntInfo & (1u << 31)) {
+                    v->control.eventInj    = v->control.exitIntInfo;
+                    v->control.eventInjErr = v->control.exitIntInfoErr;
+                }
+                if (mach_absolute_time() >= deadline && !injectionWaiting()) {
+                    timeslice = true;
+                    takePendingEvent();
+                    break;
+                }
+                continue;
+            }
+        }
+
+        /*
          * TPR shadow, see VmcsState::applyControls: a MOV to CR8 is intercepted only while the client waits for the TPR
          * to drop below its threshold. Handle it here, without a trip to userland: set V_TPR, step over the instruction,
          * and report "TPR below threshold" only when the new value really is below the threshold.
