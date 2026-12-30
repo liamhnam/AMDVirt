@@ -218,12 +218,14 @@ static const uint32_t INTR_ERRCODE    = 1u << 11;
 enum IntrType : uint32_t { INTR_EXT = 0, INTR_NMI = 2, INTR_HW_EXC = 3, INTR_SW_INT = 4, INTR_SW_EXC = 6 };
 
 struct SvmExit {
-    uint64_t code;       /* control.exitCode */
-    uint64_t info1;      /* control.exitInfo1 */
-    uint64_t info2;      /* control.exitInfo2 */
-    uint64_t rip;        /* save.rip */
-    uint64_t nextRip;    /* control.nextRip, 0 when not saved */
-    uint32_t nptPerm;    /* for NPF: rights the faulting page has (npt::PERM_*), 0 when unmapped */
+    uint64_t code;           /* control.exitCode */
+    uint64_t info1;          /* control.exitInfo1 */
+    uint64_t info2;          /* control.exitInfo2 */
+    uint64_t rip;            /* save.rip */
+    uint64_t nextRip;        /* control.nextRip, 0 when not saved */
+    uint32_t nptPerm;        /* for NPF: rights the faulting page has (npt::PERM_*), 0 when unmapped */
+    uint8_t  insnLen;        /* control.insnLen (Decode Assists), 0 when not populated */
+    uint8_t  insnBytes[15];  /* control.insnBytes (Decode Assists) */
 };
 
 struct VmxExit {
@@ -242,6 +244,33 @@ static inline bool vectorHasErrorCode(unsigned v)
 }
 
 /*
+ * Distinguishes CLTS (returns 2) vs LMSW (returns 3) on an AMD SVM CR0 write exit where Decode Assists
+ * bit 63 of EXITINFO1 is 0 (which means the instruction was CLTS or LMSW, never MOV to CR0).
+ */
+static inline unsigned classifyCr0NonMov(const uint8_t *bytes, uint8_t len, uint32_t nextLen)
+{
+    if (bytes && len >= 2) {
+        if (len > 15) len = 15;
+        unsigned i = 0;
+        while (i < len) {
+            uint8_t b = bytes[i];
+            if (b == 0x26 || b == 0x2E || b == 0x36 || b == 0x3E ||
+                b == 0x64 || b == 0x65 || b == 0x66 || b == 0x67 ||
+                b == 0xF0 || b == 0xF2 || b == 0xF3 || (b >= 0x40 && b <= 0x4F)) {
+                i++;
+                continue;
+            }
+            break;
+        }
+        if (i + 1 < len && bytes[i] == 0x0F && bytes[i + 1] == 0x06)
+            return 2u;   /* CLTS (0F 06) */
+        if (i + 2 < len && bytes[i] == 0x0F && bytes[i + 1] == 0x01 && ((bytes[i + 2] & 0x38) == 0x30))
+            return 3u;   /* LMSW (0F 01 /6) */
+    }
+    return nextLen == 2 ? 2u : 3u;
+}
+
+/*
  * Fills `out` for an SVM exit. Returns false when there is no VMX equivalent (the caller then injects #UD
  * for the SVM instructions, or treats it as an internal error).
  */
@@ -257,8 +286,15 @@ static inline bool translateExit(const SvmExit &in, VmxExit *out)
     if (code <= 0x1F || code == 0x65) {
         unsigned cr    = code == 0x65 ? 0 : (unsigned)(code & 0xF);
         bool     write = code == 0x65 || code >= 0x10;
-        uint64_t gpr   = (in.info1 >> 63) ? (in.info1 & 0xF) : 0;   /* decode assists: bit 63 = valid */
         out->reason = VMX_CR_ACCESS;
+        if (write && cr == 0 && !(in.info1 >> 63)) {
+            /* AMD SVM: EXITINFO1 bit 63 == 0 on CR0 write means CLTS or LMSW, not MOV to CR0.
+             * Intel VMX qualification bits 5:4: 2 = CLTS, 3 = LMSW (GPR field must be 0). */
+            unsigned type = classifyCr0NonMov(in.insnBytes, in.insnLen, out->instrLen);
+            out->qual = (uint64_t)cr | ((uint64_t)type << 4);
+            return true;
+        }
+        uint64_t gpr   = (in.info1 >> 63) ? (in.info1 & 0xF) : 0;   /* decode assists: bit 63 = valid */
         out->qual   = (uint64_t)cr | ((write ? 0u : 1u) << 4) | (gpr << 8);
         return true;
     }
